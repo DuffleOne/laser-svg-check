@@ -95,14 +95,22 @@ pub fn scan(paths: &[PathBuf]) {
     // Re-read the config each time so threshold tweaks apply without a restart.
     let cfg = Config::load();
     let mut seen = Seen::load();
-    let alert: Vec<PathBuf> = paths.iter().filter_map(|p| check(p, &cfg, &mut seen)).collect();
+    let results = crate::par_map(paths, |p| check(p, &cfg, &seen));
+    let mut alert = vec![];
+    for (p, (h, bad)) in paths.iter().zip(results).filter_map(|(p, r)| Some((p, r?))) {
+        seen.record(h, p, !bad);
+        if bad {
+            alert.push(p.clone());
+        }
+    }
     seen.save();
     if !alert.is_empty() {
         spawn_alert(&alert);
     }
 }
 
-fn check(p: &Path, cfg: &Config, seen: &mut Seen) -> Option<PathBuf> {
+/// The file's hash and whether it has problems, or None if it's not due a look.
+fn check(p: &Path, cfg: &Config, seen: &Seen) -> Option<(String, bool)> {
     let bytes = std::fs::read(p).ok()?;
     let h = hash(&bytes);
     if !seen.due(&h, cfg.rewarn_days) {
@@ -113,8 +121,7 @@ fn check(p: &Path, cfg: &Config, seen: &mut Seen) -> Option<PathBuf> {
     let an = crate::analyze::run(doc, &s);
     let bad = an.has_problems(&s);
     eprintln!("{}: {:.1} mm doubled", p.display(), an.removed_mm);
-    seen.record(h, p, !bad);
-    bad.then(|| p.to_path_buf())
+    Some((h, bad))
 }
 
 fn recent_svgs(dir: &Path, within: Duration) -> Vec<PathBuf> {

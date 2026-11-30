@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Big batches dropped into a watched folder are checked on up to four cores instead of one, so the alert shows up about three times sooner. The same goes for `check`, `fix` and fixing everything from the alert.
+
 ## 0.1.1 - 2026-11-12
 
 - Signed with a Developer ID and notarised by Apple, so macOS opens it without warnings.

@@ -117,6 +117,38 @@ fn main() -> Result<()> {
     }
 }
 
+/// Runs `f` over `items` on up to four threads, keeping the order. A batch of
+/// big drawings is otherwise one core grinding through them one at a time.
+/// More threads barely help and each big file holds ~150 MB while it's checked.
+pub fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let workers = std::thread::available_parallelism()
+        .map_or(4, |n| n.get().min(4))
+        .min(items.len());
+    if workers <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let mut out: Vec<(usize, R)> = std::thread::scope(|sc| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                sc.spawn(|| {
+                    let mut done = vec![];
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(i) else { break };
+                        done.push((i, f(item)));
+                    }
+                    done
+                })
+            })
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    });
+    out.sort_by_key(|(i, _)| *i);
+    out.into_iter().map(|(_, r)| r).collect()
+}
+
 pub fn analyse_file(path: &Path, s: &Settings) -> Result<analyze::Analysis> {
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let src = String::from_utf8_lossy(&bytes).into_owned();
@@ -155,22 +187,23 @@ fn cli_check(paths: Vec<PathBuf>, s: Settings, fix: bool) -> Result<()> {
         eprintln!("no SVGs given\n\n{USAGE}");
         std::process::exit(2);
     }
-    let mut bad = 0;
-    for path in files {
-        match analyse_file(&path, &s) {
+    // Each analysis is dropped as soon as its file is done; holding them all
+    // until the end costs gigabytes on a big batch.
+    let results = par_map(&files, |path| -> Result<(bool, String, Option<PathBuf>)> {
+        Ok(match analyse_file(path, &s) {
             Ok(an) if an.has_problems(&s) => {
-                bad += 1;
-                println!(
+                let msg = format!(
                     "{}: {} cut twice, in {}",
                     path.display(),
                     ui::length(an.removed_mm),
                     ui::areas(an.areas.len())
                 );
-                if fix {
-                    let out = fix::write_fixed(&an, &path)?;
-                    store::mark_clean(&out);
-                    println!("  fixed copy: {}", out.display());
-                }
+                let out = if fix {
+                    Some(fix::write_fixed(&an, path)?)
+                } else {
+                    None
+                };
+                (true, msg, out)
             }
             Ok(an) => {
                 let note = if an.doc.skipped.is_empty() {
@@ -178,12 +211,20 @@ fn cli_check(paths: Vec<PathBuf>, s: Settings, fix: bool) -> Result<()> {
                 } else {
                     format!(" (ignored {})", an.doc.skipped.join(", "))
                 };
-                println!("{}: ok{note}", path.display());
+                (false, format!("{}: ok{note}", path.display()), None)
             }
-            Err(e) => {
-                bad += 1;
-                println!("{}: couldn't read: {e:#}", path.display());
-            }
+            Err(e) => (true, format!("{}: couldn't read: {e:#}", path.display()), None),
+        })
+    });
+    let mut bad = 0;
+    for res in results {
+        let (problem, msg, out) = res?;
+        bad += problem as usize;
+        println!("{msg}");
+        if let Some(out) = out {
+            // Not in the threads: every call rewrites seen.json.
+            store::mark_clean(&out);
+            println!("  fixed copy: {}", out.display());
         }
     }
     if bad > 0 && !fix {

@@ -84,7 +84,10 @@ impl Seen {
 /// Marks a file we wrote ourselves (a fixed copy) as clean, so the watcher
 /// skips it without even parsing it.
 pub fn mark_clean(path: &Path) {
+    // Fixes run in parallel; without this, two load-modify-saves can drop one.
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     if let Ok(bytes) = std::fs::read(path) {
+        let _guard = LOCK.lock();
         let mut seen = Seen::load();
         seen.record(hash(&bytes), path, true);
         seen.save();

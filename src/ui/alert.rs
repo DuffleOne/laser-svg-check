@@ -45,10 +45,12 @@ pub struct Alert {
 
 pub fn open(paths: Vec<PathBuf>, cx: &mut App) {
     let s = settings();
+    let analysed = crate::par_map(&paths, |p| crate::analyse_file(p, &s).ok());
     let items: Vec<(PathBuf, Arc<Analysis>)> = paths
         .into_iter()
-        .filter_map(|p| {
-            let an = crate::analyse_file(&p, &s).ok()?;
+        .zip(analysed)
+        .filter_map(|(p, an)| {
+            let an = an?;
             an.has_problems(&s).then(|| (p, Arc::new(an)))
         })
         .collect();
@@ -99,27 +101,24 @@ impl Alert {
         cx.spawn(async move |this, cx| {
             let results = cx
                 .background_spawn(async move {
-                    items
-                        .iter()
-                        .map(|(p, an)| {
-                            let out = fix_one(p, an);
-                            let (missing, still_doubled) = match &out {
-                                Ok(f) => match crate::analyse_file(f, &s) {
-                                    Ok(fixed) => (
-                                        Some(crate::verify::missing(an, &fixed, &s)),
-                                        fixed.has_problems(&s).then_some(fixed.removed_mm),
-                                    ),
-                                    Err(_) => (None, None),
-                                },
+                    crate::par_map(&items, |(p, an)| {
+                        let out = fix_one(p, an);
+                        let (missing, still_doubled) = match &out {
+                            Ok(f) => match crate::analyse_file(f, &s) {
+                                Ok(fixed) => (
+                                    Some(crate::verify::missing(an, &fixed, &s)),
+                                    fixed.has_problems(&s).then_some(fixed.removed_mm),
+                                ),
                                 Err(_) => (None, None),
-                            };
-                            Fixed {
-                                out,
-                                missing,
-                                still_doubled,
-                            }
-                        })
-                        .collect::<Vec<_>>()
+                            },
+                            Err(_) => (None, None),
+                        };
+                        Fixed {
+                            out,
+                            missing,
+                            still_doubled,
+                        }
+                    })
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
